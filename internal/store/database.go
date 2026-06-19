@@ -160,14 +160,14 @@ func (d *DBStore) Migrate(ctx context.Context) error {
 	if err := d.migrateConfigsMergeScopeID(ctx); err != nil {
 		return fmt.Errorf("migrate configs scope_id: %w", err)
 	}
+	if err := d.migrateChannelsAddSharedIdentity(ctx); err != nil {
+		return fmt.Errorf("migrate channels shared_identity: %w", err)
+	}
 	if err := d.migrateChannelsFromConfigs(ctx); err != nil {
 		return fmt.Errorf("migrate channels from configs: %w", err)
 	}
 	if err := d.migrateConfigsDropLegacyColumns(ctx); err != nil {
 		return fmt.Errorf("migrate configs drop legacy columns: %w", err)
-	}
-	if err := d.migrateChannelsAddSharedIdentity(ctx); err != nil {
-		return fmt.Errorf("migrate channels shared_identity: %w", err)
 	}
 	return nil
 }
@@ -1906,7 +1906,7 @@ func (d *DBStore) GetUserByExternal(ctx context.Context, ownerUserID, externalID
 		return nil, ErrNotFound
 	}
 	row := d.db.QueryRowContext(ctx,
-		fmt.Sprintf(`SELECT `+userColumns+` FROM users WHERE owner_user_id = %s AND external_id = %s LIMIT 1`,
+		fmt.Sprintf(`SELECT `+userColumns+` FROM users WHERE owner_user_id = %s AND external_id = %s ORDER BY created_at ASC LIMIT 1`,
 			d.ph(1), d.ph(2)),
 		ownerUserID, externalID)
 	u, err := scanUser(row)
@@ -2212,7 +2212,7 @@ const agentSelectCols = `id, user_id, name, config, is_public, created_at, updat
 
 func (d *DBStore) ListAgents(ctx context.Context, ownerUserID string) ([]AgentRecord, error) {
 	rows, err := d.db.QueryContext(ctx,
-		fmt.Sprintf(`SELECT `+agentSelectCols+` FROM agents WHERE user_id = %s ORDER BY created_at`, d.ph(1)),
+		fmt.Sprintf(`SELECT `+agentSelectCols+` FROM agents WHERE user_id = %s ORDER BY created_at DESC`, d.ph(1)),
 		ownerUserID)
 	if err != nil {
 		return nil, err
@@ -2337,6 +2337,35 @@ func (d *DBStore) GetSession(ctx context.Context, userID, agentID, sessionKey st
 	return &rec, nil
 }
 
+// LookupSessionOwner returns the user_id that owns the given session row.
+func (d *DBStore) LookupSessionOwner(ctx context.Context, agentID, sessionKey string) (string, error) {
+	var uid string
+	err := d.db.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT user_id FROM sessions WHERE agent_id = %s AND session_key = %s`,
+			d.ph(1), d.ph(2)),
+		agentID, sessionKey).Scan(&uid)
+	if err != nil {
+		return "", scanErr(err)
+	}
+	return uid, nil
+}
+
+// GetSessionByKey loads a session by (agentID, sessionKey) without
+// user_id scoping. Safe because session_key is globally unique.
+func (d *DBStore) GetSessionByKey(ctx context.Context, agentID, sessionKey string) (*SessionRecord, error) {
+	row := d.db.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT messages, channel, account_id, chat_id, project_id, updated_at FROM sessions WHERE agent_id = %s AND session_key = %s`,
+			d.ph(1), d.ph(2)),
+		agentID, sessionKey)
+	var msgsStr string
+	var rec SessionRecord
+	if err := row.Scan(&msgsStr, &rec.Channel, &rec.AccountID, &rec.ChatID, &rec.ProjectID, &rec.UpdatedAt); err != nil {
+		return nil, scanErr(err)
+	}
+	json.Unmarshal([]byte(msgsStr), &rec.Messages)
+	return &rec, nil
+}
+
 // SaveSession upserts the session row. Channel / AccountID / ChatID /
 // ProjectID are written on INSERT only; the ON CONFLICT branch
 // deliberately preserves the existing values so a callback that didn't
@@ -2376,10 +2405,16 @@ func (d *DBStore) SaveSession(ctx context.Context, userID, agentID, sessionKey s
 }
 
 func (d *DBStore) ListSessions(ctx context.Context, userID, agentID string) ([]SessionMeta, error) {
+	// Include sessions owned by the caller AND sessions owned by any
+	// app_user whose owner_user_id is the caller. This surfaces IM
+	// conversations routed through an API-key-provisioned app_user's
+	// channel binding in the web dashboard sidebar.
 	rows, err := d.db.QueryContext(ctx,
-		fmt.Sprintf(`SELECT session_key, channel, account_id, chat_id, project_id, title, message_count, updated_at, COALESCE(chatter_user_id,'') FROM sessions
-			WHERE user_id = %s AND agent_id = %s ORDER BY updated_at DESC`, d.ph(1), d.ph(2)),
-		userID, agentID)
+		fmt.Sprintf(`SELECT session_key, user_id, channel, account_id, chat_id, project_id, title, message_count, updated_at, COALESCE(chatter_user_id,'') FROM sessions
+			WHERE agent_id = %s AND user_id IN (
+				SELECT id FROM users WHERE id = %s OR owner_user_id = %s
+			) ORDER BY updated_at DESC`, d.ph(1), d.ph(2), d.ph(3)),
+		agentID, userID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -2387,7 +2422,7 @@ func (d *DBStore) ListSessions(ctx context.Context, userID, agentID string) ([]S
 	var metas []SessionMeta
 	for rows.Next() {
 		var m SessionMeta
-		if err := rows.Scan(&m.Key, &m.Channel, &m.AccountID, &m.ChatID, &m.ProjectID, &m.Title, &m.MessageCount, &m.UpdatedAt, &m.ChatterUserID); err != nil {
+		if err := rows.Scan(&m.Key, &m.UserID, &m.Channel, &m.AccountID, &m.ChatID, &m.ProjectID, &m.Title, &m.MessageCount, &m.UpdatedAt, &m.ChatterUserID); err != nil {
 			return nil, err
 		}
 		metas = append(metas, m)
@@ -2452,6 +2487,48 @@ func (d *DBStore) ListSessionOwnerPairsByAgents(ctx context.Context, agentIDs []
 	return pairs, rows.Err()
 }
 
+func (d *DBStore) ListSessionsPaginated(ctx context.Context, agentIDs []string, offset, limit int) ([]SessionMeta, int, error) {
+	var where string
+	var args []any
+	if agentIDs != nil {
+		if len(agentIDs) == 0 {
+			return nil, 0, nil
+		}
+		phs := make([]string, len(agentIDs))
+		args = make([]any, len(agentIDs))
+		for i, id := range agentIDs {
+			phs[i] = d.ph(i + 1)
+			args[i] = id
+		}
+		where = `WHERE agent_id IN (` + strings.Join(phs, ",") + `)`
+	}
+	// Total count.
+	var total int
+	countQ := `SELECT COUNT(*) FROM sessions ` + where
+	if err := d.db.QueryRowContext(ctx, countQ, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	// Page query.
+	dataQ := fmt.Sprintf(`SELECT session_key, user_id, agent_id, channel, account_id, chat_id, project_id, title, message_count, updated_at, COALESCE(chatter_user_id,'')
+		FROM sessions %s ORDER BY updated_at DESC LIMIT %d OFFSET %d`, where, limit, offset)
+	rows, err := d.db.QueryContext(ctx, dataQ, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var metas []SessionMeta
+	for rows.Next() {
+		var m SessionMeta
+		var agentID string
+		if err := rows.Scan(&m.Key, &m.UserID, &agentID, &m.Channel, &m.AccountID, &m.ChatID, &m.ProjectID, &m.Title, &m.MessageCount, &m.UpdatedAt, &m.ChatterUserID); err != nil {
+			return nil, 0, err
+		}
+		m.AgentID = agentID
+		metas = append(metas, m)
+	}
+	return metas, total, rows.Err()
+}
+
 // LookupSessionTriple is ResolveActiveSessionKey's inverse: given a
 // session_key (the canonical row id), return the (channel, accountID,
 // chatID) it belongs to. Used by handlers that take a session_key from
@@ -2501,10 +2578,29 @@ func (d *DBStore) ResolveActiveSessionKey(ctx context.Context, userID, agentID, 
 			d.ph(1), d.ph(2), d.ph(3), d.ph(4), d.ph(5)),
 		userID, agentID, channel, accountID, chatID)
 	var key string
-	if err := row.Scan(&key); err != nil {
-		return "", scanErr(err)
+	if err := row.Scan(&key); err == nil {
+		return key, nil
 	}
-	return key, nil
+	// Fallback for IM channels: when the bot is re-scanned the
+	// accountID changes (e.g. iLink assigns a new bot ID) but the
+	// chatID (platform user openid) stays the same. Try matching by
+	// (channel, chatID) only so the conversation continues in the
+	// existing session instead of minting a fresh one. Also widen
+	// user_id to include child app_users (the session may have been
+	// created under a different app_user or the web user).
+	if channel != "" && channel != "web" && channel != "api" && channel != "shared" {
+		row = d.db.QueryRowContext(ctx,
+			fmt.Sprintf(`SELECT session_key FROM sessions
+				WHERE agent_id = %s AND channel = %s AND chat_id = %s
+				  AND user_id IN (SELECT id FROM users WHERE id = %s OR owner_user_id = %s)
+				ORDER BY updated_at DESC LIMIT 1`,
+				d.ph(1), d.ph(2), d.ph(3), d.ph(4), d.ph(5)),
+			agentID, channel, chatID, userID, userID)
+		if err := row.Scan(&key); err == nil {
+			return key, nil
+		}
+	}
+	return "", ErrNotFound
 }
 
 func (d *DBStore) DeleteSession(ctx context.Context, userID, agentID, sessionKey string) error {
@@ -3171,6 +3267,15 @@ func (d *DBStore) SaveChannel(ctx context.Context, ch *ChannelRecord) error {
 		ch.ID = randomChannelID()
 	}
 	dataBytes, _ := json.Marshal(ch.Data)
+	// Convert bools to int for PostgreSQL INTEGER columns.
+	enabledInt := 0
+	if ch.Enabled {
+		enabledInt = 1
+	}
+	sharedIdent := 0
+	if ch.SharedIdentity {
+		sharedIdent = 1
+	}
 	if d.dialect == "postgres" {
 		_, err := d.db.ExecContext(ctx,
 			`INSERT INTO channels (id, user_id, agent_id, type, account_id, enabled, bot_token, base_url, platform_user_id, shared_identity, data, created_at, updated_at)
@@ -3178,7 +3283,7 @@ func (d *DBStore) SaveChannel(ctx context.Context, ch *ChannelRecord) error {
 				ON CONFLICT (type, account_id) DO UPDATE SET
 				  user_id=$2, agent_id=$3, enabled=$6, bot_token=$7, base_url=$8,
 				  platform_user_id=$9, shared_identity=$10, data=$11, updated_at=$13`,
-			ch.ID, ch.UserID, ch.AgentID, ch.Type, ch.AccountID, ch.Enabled, ch.BotToken, ch.BaseURL, ch.PlatformUserID, ch.SharedIdentity, string(dataBytes), ch.CreatedAt, ch.UpdatedAt)
+			ch.ID, ch.UserID, ch.AgentID, ch.Type, ch.AccountID, enabledInt, ch.BotToken, ch.BaseURL, ch.PlatformUserID, sharedIdent, string(dataBytes), ch.CreatedAt, ch.UpdatedAt)
 		return err
 	}
 	_, err := d.db.ExecContext(ctx,
@@ -3189,7 +3294,7 @@ func (d *DBStore) SaveChannel(ctx context.Context, ch *ChannelRecord) error {
 			  bot_token=excluded.bot_token, base_url=excluded.base_url,
 			  platform_user_id=excluded.platform_user_id, shared_identity=excluded.shared_identity,
 			  data=excluded.data, updated_at=excluded.updated_at`,
-		ch.ID, ch.UserID, ch.AgentID, ch.Type, ch.AccountID, ch.Enabled, ch.BotToken, ch.BaseURL, ch.PlatformUserID, ch.SharedIdentity, string(dataBytes), ch.CreatedAt, ch.UpdatedAt)
+		ch.ID, ch.UserID, ch.AgentID, ch.Type, ch.AccountID, enabledInt, ch.BotToken, ch.BaseURL, ch.PlatformUserID, sharedIdent, string(dataBytes), ch.CreatedAt, ch.UpdatedAt)
 	return err
 }
 
@@ -3222,9 +3327,12 @@ func randomChannelID() string {
 func scanChannelRow(row rowScanner) (*ChannelRecord, error) {
 	var c ChannelRecord
 	var dataStr string
-	if err := row.Scan(&c.ID, &c.UserID, &c.AgentID, &c.Type, &c.AccountID, &c.Enabled, &c.BotToken, &c.BaseURL, &c.PlatformUserID, &c.SharedIdentity, &dataStr, &c.CreatedAt, &c.UpdatedAt); err != nil {
+	var enabledInt, sharedIdent int
+	if err := row.Scan(&c.ID, &c.UserID, &c.AgentID, &c.Type, &c.AccountID, &enabledInt, &c.BotToken, &c.BaseURL, &c.PlatformUserID, &sharedIdent, &dataStr, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return nil, scanErr(err)
 	}
+	c.Enabled = enabledInt != 0
+	c.SharedIdentity = sharedIdent != 0
 	json.Unmarshal([]byte(dataStr), &c.Data)
 	return &c, nil
 }
@@ -3234,9 +3342,12 @@ func scanChannels(rows *sql.Rows) ([]ChannelRecord, error) {
 	for rows.Next() {
 		var c ChannelRecord
 		var dataStr string
-		if err := rows.Scan(&c.ID, &c.UserID, &c.AgentID, &c.Type, &c.AccountID, &c.Enabled, &c.BotToken, &c.BaseURL, &c.PlatformUserID, &c.SharedIdentity, &dataStr, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		var enabledInt, sharedIdent int
+		if err := rows.Scan(&c.ID, &c.UserID, &c.AgentID, &c.Type, &c.AccountID, &enabledInt, &c.BotToken, &c.BaseURL, &c.PlatformUserID, &sharedIdent, &dataStr, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, err
 		}
+		c.Enabled = enabledInt != 0
+		c.SharedIdentity = sharedIdent != 0
 		json.Unmarshal([]byte(dataStr), &c.Data)
 		out = append(out, c)
 	}

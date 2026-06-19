@@ -63,6 +63,14 @@ type Store interface {
 
 	// --- Sessions (per user, per agent — chat history is private) ---
 	GetSession(ctx context.Context, userID, agentID, sessionKey string) (*SessionRecord, error)
+	// GetSessionByKey loads a session by (agentID, sessionKey) without
+	// user_id scoping. Used when the caller's user_id may differ from
+	// the session's owner (e.g. parent user viewing a child app_user's
+	// session in the dashboard).
+	GetSessionByKey(ctx context.Context, agentID, sessionKey string) (*SessionRecord, error)
+	// LookupSessionOwner returns the user_id that owns the given session.
+	// Used to resolve the correct user_id for cross-user session reads.
+	LookupSessionOwner(ctx context.Context, agentID, sessionKey string) (string, error)
 	SaveSession(ctx context.Context, userID, agentID, sessionKey string, session *SessionRecord) error
 	ListSessions(ctx context.Context, userID, agentID string) ([]SessionMeta, error)
 	// ListSessionOwnerPairs returns every distinct (user_id, agent_id)
@@ -78,6 +86,10 @@ type Store interface {
 	// restricted to the given agent IDs. Used by the scoped /api/chats
 	// endpoint so user/agent API keys see only their authorized agents.
 	ListSessionOwnerPairsByAgents(ctx context.Context, agentIDs []string) ([]SessionOwnerPair, error)
+	// ListSessionsPaginated returns a page of session metadata ordered by
+	// updated_at DESC. When agentIDs is nil every agent is included (admin
+	// view); otherwise only the listed agents. Returns (rows, totalCount, err).
+	ListSessionsPaginated(ctx context.Context, agentIDs []string, offset, limit int) ([]SessionMeta, int, error)
 	DeleteSession(ctx context.Context, userID, agentID, sessionKey string) error
 	RenameSession(ctx context.Context, userID, agentID, sessionKey, title string) error
 	// MoveSession reassigns a session to a different project (or
@@ -436,6 +448,8 @@ type SessionOwnerPair struct {
 // SessionMeta is summary info for a session (for listing).
 type SessionMeta struct {
 	Key           string    `json:"key"`
+	UserID        string    `json:"userId,omitempty"`  // session owner (may differ from the listing caller when child app_users are included)
+	AgentID       string    `json:"agentId,omitempty"` // populated by ListSessionsPaginated
 	Channel       string    `json:"channel,omitempty"`
 	AccountID     string    `json:"accountId,omitempty"`
 	ChatID        string    `json:"chatId,omitempty"`

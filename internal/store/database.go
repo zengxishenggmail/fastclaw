@@ -552,6 +552,13 @@ func (d *DBStore) migrateConfigsMergeScopeID(ctx context.Context) error {
 	END WHERE scope_id = ''`); err != nil {
 		return fmt.Errorf("backfill scope_id: %w", err)
 	}
+	// Ensure the index exists now that scope_id is guaranteed present.
+	// IF NOT EXISTS makes this a no-op on fresh installs (already created
+	// by migrationSQL) and on re-runs.
+	if _, err := d.db.ExecContext(ctx,
+		`CREATE INDEX IF NOT EXISTS idx_configs_scope ON configs (kind, scope_id)`); err != nil {
+		return fmt.Errorf("create idx_configs_scope: %w", err)
+	}
 	return nil
 }
 
@@ -1599,13 +1606,10 @@ func (d *DBStore) migrationSQL() []string {
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			UNIQUE (kind, scope_id, name)
 		)`,
-		// idx_configs_lookup creation moved to
-		// migrateConfigsScopeToUserAgent so it runs after the column-add
-		// step on legacy databases (where the columns it references
-		// don't exist yet at this point in migrationSQL). Fresh installs
-		// hit the IF NOT EXISTS path inside the migrator and still get
-		// the index.
-		`CREATE INDEX IF NOT EXISTS idx_configs_scope ON configs (kind, scope_id)`,
+		// idx_configs_scope creation moved to migrateConfigsMergeScopeID
+		// so it runs after scope_id is guaranteed to exist on legacy DBs.
+		// Fresh installs hit the IF NOT EXISTS path inside the migrator
+		// and still get the index.
 		`CREATE TABLE IF NOT EXISTS cron_jobs (
 			id TEXT PRIMARY KEY,
 			user_id TEXT NOT NULL DEFAULT '',

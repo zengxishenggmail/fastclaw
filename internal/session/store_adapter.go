@@ -165,6 +165,8 @@ func sessionMessageFromProvider(m provider.Message) store.SessionMessage {
 		Thinking:     m.Thinking,
 		RawAssistant: m.RawAssistant,
 		Origin:       m.Origin,
+		Provider:     m.Provider,
+		Model:        m.Model,
 	}
 	if len(m.ToolCalls) > 0 {
 		out.ToolCalls = m.ToolCalls
@@ -189,6 +191,8 @@ func providerMessageFromStored(m store.SessionMessage) provider.Message {
 		Thinking:     m.Thinking,
 		RawAssistant: m.RawAssistant,
 		Origin:       m.Origin,
+		Provider:     m.Provider,
+		Model:        m.Model,
 	}
 	if m.ToolCalls != nil {
 		if raw, err := json.Marshal(m.ToolCalls); err == nil {
@@ -294,16 +298,17 @@ func (a *StoreAdapter) ListWebSessions(ctx context.Context, agentID string) ([]W
 			title = preview
 		}
 		sessions = append(sessions, WebSession{
-			ID:           m.Key,
-			Channel:      channel,
-			AccountID:    m.AccountID,
-			ChatID:       m.ChatID,
-			ProjectID:    m.ProjectID,
-			Title:        title,
-			Preview:      preview,
-			ThumbnailURL: thumb,
-			CreatedAt:    m.UpdatedAt.UnixMilli(),
-			UpdatedAt:    m.UpdatedAt.UnixMilli(),
+			ID:            m.Key,
+			Channel:       channel,
+			AccountID:     m.AccountID,
+			ChatID:        m.ChatID,
+			ProjectID:     m.ProjectID,
+			Title:         title,
+			Preview:       preview,
+			ThumbnailURL:  thumb,
+			CreatedAt:     m.UpdatedAt.UnixMilli(),
+			UpdatedAt:     m.UpdatedAt.UnixMilli(),
+			ChatterUserID: m.ChatterUserID,
 		})
 	}
 	return sessions, nil

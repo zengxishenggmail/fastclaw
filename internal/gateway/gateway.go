@@ -174,6 +174,7 @@ type Gateway struct {
 	workspace   workspace.Store
 	sandboxPool sandbox.ExecutorPool
 	usage       usage.Meter
+	quotaStore  usage.QuotaStore
 	envCfg      *config.EnvConfig
 	// projectRuntime is the coding-agent runtime manager (live dev server
 	// + preview). Set by SetProjectRuntime after construction; nil keeps
@@ -222,6 +223,9 @@ func (g *Gateway) Workspace() workspace.Store { return g.workspace }
 
 // Usage returns the per-tenant resource meter.
 func (g *Gateway) Usage() usage.Meter { return g.usage }
+
+// QuotaStore returns the per-user quota store.
+func (g *Gateway) QuotaStore() usage.QuotaStore { return g.quotaStore }
 
 // Store returns the gateway's storage backend.
 func (g *Gateway) Store() store.Store { return g.store }
@@ -290,8 +294,10 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 	// back to MemMeter if the store doesn't expose a *sql.DB (shouldn't
 	// happen in real installs — only an embedded test double would).
 	var meter usage.Meter = usage.NewMemMeter()
+	var quotaStore usage.QuotaStore = usage.NewMemQuotaStore()
 	if dbs, ok := st.(*store.DBStore); ok {
 		meter = usage.NewSQLMeter(dbs.DB(), dbs.Dialect())
+		quotaStore = usage.NewSQLQuotaStore(dbs.DB(), dbs.Dialect())
 	}
 	ws := wsInner
 
@@ -381,8 +387,9 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 		accounts:    accts,
 		workspace:   ws,
 		usage:       meter,
+		quotaStore:  quotaStore,
 		sandboxPool: systemSandboxPool,
-		users:       newUserSpaceRegistry(mb, st, ws, meter, systemSandboxPool, pluginMgr),
+		users:       newUserSpaceRegistry(mb, st, ws, meter, quotaStore, systemSandboxPool, pluginMgr),
 		chanMgr:     chanMgr,
 		webChan:     webChan,
 		scheduler:   scheduler,
@@ -737,14 +744,34 @@ const (
 	NSBindings       = "bindings"
 )
 
-// registerChannelsFromStore loads every enabled kind="channel" row from
-// configs and starts a channel adapter for each, regardless of
-// scope. The owner is captured per-row and resolved at message receipt
-// time via LookupChannelByCredential.
+// registerChannelsFromStore loads every enabled channel from the
+// channels table and starts a channel adapter for each. Falls back
+// to configs (kind='channel') when the channels table is empty (pre-
+// migration installs). The owner is captured per-row and resolved at
+// message receipt time via LookupChannel / LookupChannelByCredential.
 func registerChannelsFromStore(st store.Store, mb *bus.MessageBus, chanMgr *channels.Manager) error {
 	if st == nil {
 		return nil
 	}
+	// Try the new channels table first.
+	chRows, err := st.ListAllChannels(context.Background())
+	if err != nil {
+		slog.Warn("ListAllChannels failed, falling back to configs", "error", err)
+		chRows = nil
+	}
+	if len(chRows) > 0 {
+		for _, r := range chRows {
+			if !r.Enabled {
+				continue
+			}
+			if err := registerChannelFromRecord(r, mb, chanMgr, st, false); err != nil {
+				slog.Warn("register channel failed",
+					"type", r.Type, "user_id", r.UserID, "agent_id", r.AgentID, "error", err)
+			}
+		}
+		return nil
+	}
+	// Fallback: read from configs for pre-migration installs.
 	rows, err := allChannelRows(st)
 	if err != nil {
 		return err

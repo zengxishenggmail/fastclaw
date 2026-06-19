@@ -12,7 +12,7 @@
 - 阶段 4:覆盖安装
 - 阶段 5:版本验证
 - 阶段 6:启动健康验证
-- 踩坑详解(4 条)
+- 踩坑详解(5 条)
 - 失败处理速查
 
 ## 核心理念
@@ -243,6 +243,38 @@ system sandbox lifecycle pool enabled idleTTL=10m0s hydrate=true
 
 **处理:** 告知用户"docker 当前未运行,需要沙箱类功能时再启动 Docker Desktop 即可",不要因为这行日志或 `docker info` 报错就回滚升级。
 
+### 坑 #5:scope_id 迁移 crash-loop ⭐(跨版本升级最致命)
+
+从旧版本升级到含 **configs 表重构**(upstream 把 `configs` 的多态 `(scope, scope_id)` 拆成 `user_id`/`agent_id`,channels 独立成表)的版本时,老 DB 首次启动会迁移失败,二进制反复重启:
+
+```
+level=INFO msg="running database migrations"
+Error: create gateway: open store: migrate: migrate: SQL logic error: no such column: scope_id (1)
+SQL: CREATE INDEX IF NOT EXISTS idx_configs_scope ON configs (kind, scope_id)
+[daemon] gateway crashed after 0s (attempt 2/10), restarting in 2s
+```
+
+**根因(迁移顺序 bug):** 新 schema 的 `idx_configs_scope` 索引创建语句被放在了 `migrationSQL()`(初始建表批次)里。对**全新安装**没问题(新建的 configs 表自带 `scope_id` 列);但对**老 DB**,`CREATE TABLE IF NOT EXISTS configs` 是 no-op(表已存在,且经过更早的迁移后旧 `scope_id` 列已被删),于是索引语句引用了一个还不存在的列 —— 而负责给老表补 `scope_id` 列的 `migrateConfigsMergeScopeID()` 在迁移序列里**排在该索引之后**,永远轮不到执行。
+
+**表现差异:**
+- **本机(目标 A)**:`fastclaw daemon restart` 后端口起不来,日志反复刷同一条 ERROR。
+- **VPS(目标 B)**:systemd `Restart=always` 下表现为 crash-loop,`systemctl --user status` 显示 `activating (auto-restart)`,极易被 `pgrep` 误判成"在运行"(见 remote-deploy 踩坑 #2)。
+
+**修法(本仓库已修复并 commit):** 把索引创建从 `migrationSQL()` 移除,改放到 `migrateConfigsMergeScopeID()` 末尾 —— 即**确保 `scope_id` 列已 ADD 之后再建索引**。`CREATE INDEX IF NOT EXISTS` 对全新安装是幂等 no-op(建表批次已经建过),不影响新装路径。
+
+```go
+// migrateConfigsMergeScopeID() 末尾,backfill 之后:
+if _, err := d.db.ExecContext(ctx,
+    `CREATE INDEX IF NOT EXISTS idx_configs_scope ON configs (kind, scope_id)`); err != nil {
+    return fmt.Errorf("create idx_configs_scope: %w", err)
+}
+```
+
+**给本技能的教训:**
+1. 升级前**务必备份 DB**(确认门 3 的默认值就是为此)。踩了这个坑,回滚 = 换回旧二进制 + 还原备份的 DB。
+2. 这是"迁移引用了尚未创建的列"的典型形态。任何 `CREATE INDEX ... ON <表> (<新列>)` 都必须排在对应的 `ADD COLUMN` 迁移**之后**,不能放进初始建表批次里 —— 那批次对老库是 no-op。
+3. 确保投送/安装的二进制是**含修复的 commit**。merge upstream 后第一次升级尤其要警惕这类迁移顺序问题:先在本机升一次验证迁移通过,再交叉编译投送 VPS,避免把会 crash-loop 的二进制送上生产。
+
 ## 失败处理速查
 
 | 现象 | 优先排查 |
@@ -254,4 +286,6 @@ system sandbox lifecycle pool enabled idleTTL=10m0s hydrate=true
 | `fastclaw version` 仍是旧版 | `hash -r`;`which -a fastclaw` 查 PATH 里有没有更优先的二进制 |
 | Web UI 返回 503 | **先排除代理**(坑 #3),用 `--noproxy '*'` 或 127.0.0.1 复测 |
 | 日志 `backend=docker` 但 docker 没起 | 非致命(坑 #4),仅沙箱类功能受影响 |
-| 启动后迁移报错 | 看 `running database migrations` 后的 ERROR;若升级前备份了 DB 可回滚二进制 + 还原 DB |
+| 启动后迁移报错 `no such column: scope_id` | configs 重构迁移顺序 bug(坑 #5);确认二进制含修复 commit,回滚则换旧二进制 + 还原备份 DB |
+| 启动后其他迁移报错 | 看 `running database migrations` 后的 ERROR;若升级前备份了 DB 可回滚二进制 + 还原 DB |
+| 服务反复重启 / `activating (auto-restart)` | 迁移或启动失败导致 crash-loop(坑 #5);看日志而非进程状态,别被 `pgrep` 抓到的瞬时进程骗 |

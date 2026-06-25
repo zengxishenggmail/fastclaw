@@ -2002,8 +2002,8 @@ func (d *DBStore) DeleteUser(ctx context.Context, id string) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
-			fmt.Sprintf(`DELETE FROM configs WHERE (scope = 'agent' AND scope_id = %s) OR (scope = 'user-agent' AND scope_id LIKE %s)`,
-				d.ph(1), d.ph(2)), aid, "%/"+aid); err != nil {
+			fmt.Sprintf("DELETE FROM configs WHERE scope_id = %s OR scope_id LIKE %s", d.ph(1), d.ph(2)),
+			aid, "%/"+aid); err != nil {
 			return err
 		}
 	}
@@ -2292,14 +2292,11 @@ func (d *DBStore) DeleteAgent(ctx context.Context, agentID string) error {
 		fmt.Sprintf(`DELETE FROM apikey_agents WHERE agent_id = %s`, d.ph(1)), agentID); err != nil {
 		return err
 	}
-	// Drop every config row pointing at this agent. After the configs
-	// refactor agent identity lives in scope_id, not a dedicated
-	// agent_id column: official agent rows are (scope='agent',
-	// scope_id=X); per-user overrides are (scope='user-agent',
-	// scope_id='<user>/X'). Match both.
+	// Drop every config row pointing at this agent — official agent rows
+	// (scope_id=X) and per-user agent overrides (scope_id=user/X).
 	if _, err := tx.ExecContext(ctx,
-		fmt.Sprintf(`DELETE FROM configs WHERE (scope = 'agent' AND scope_id = %s) OR (scope = 'user-agent' AND scope_id LIKE %s)`,
-			d.ph(1), d.ph(2)), agentID, "%/"+agentID); err != nil {
+		fmt.Sprintf(`DELETE FROM configs WHERE scope_id = %s OR scope_id LIKE %s`, d.ph(1), d.ph(2)),
+		agentID, "%/"+agentID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,

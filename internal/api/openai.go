@@ -11,6 +11,7 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/agent"
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/bus"
+	"github.com/fastclaw-ai/fastclaw/internal/config"
 )
 
 // chatCompletionRequest mirrors the OpenAI chat completion request.
@@ -177,17 +178,34 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// OpenAI's `user` body field, when present on an api_key call,
-	// rebinds the identity to the corresponding app_user (lazy mint).
-	// Header X-Fastclaw-End-User does the same job pre-handler in the
-	// auth middleware; we run this *after* the middleware so the body
-	// value wins iff both are present (the body field is more
-	// specific to this call than a static header). Errors here are
-	// non-fatal — request continues under the unswitched identity.
-	if req.User != "" && s.authResolver != nil {
+	// Resolve the end-user identity (OpenAI `user` body field, or the
+	// X-Fastclaw-End-User header) into a stable app_user id used ONLY for
+	// per-end-user memory isolation (MEMORY.md / USER.md), carried on
+	// msg.UserID below.
+	//
+	// CRITICAL: we deliberately do NOT stamp this onto the request identity.
+	// Doing so would switch the UserSpace lookup to the app_user, whose
+	// account owns no agents → resolveAgent returns nil → 404. The agent
+	// must always be resolved out of the OWNER's space; the end-user only
+	// scopes memory. This mirrors how IM channels work (routing.go's
+	// resolveChatter sets msg.UserID while the UserSpace stays owner-keyed).
+	// See fastclaw-v1-memory-isolation-fix.md.
+	ownerUserID := config.UserIDFromContext(r.Context()) // pre-switch = api key owner
+	var endUserID string                                 // app_user u_xxx, or "" → falls back to owner
+
+	// Body `user` wins over the X-Fastclaw-End-User header (more specific
+	// to this call than a static header), matching the agent_id precedence.
+	endUserExternalID := req.User
+	if endUserExternalID == "" {
+		endUserExternalID = strings.TrimSpace(r.Header.Get(auth.EndUserHeader))
+	}
+	if endUserExternalID != "" && s.authResolver != nil {
 		if ident, ok := auth.FromContext(r.Context()); ok {
-			if next, swErr := s.authResolver.SwitchToAppUser(r.Context(), ident, req.User); swErr == nil {
-				r = r.WithContext(auth.WithIdentity(r.Context(), next))
+			// SwitchToAppUser lazy-mints / looks up the app_user for
+			// (owner, externalID); we keep ONLY its UserID for memory scope
+			// and intentionally discard the switched identity otherwise.
+			if switched, swErr := s.authResolver.SwitchToAppUser(r.Context(), ident, endUserExternalID); swErr == nil {
+				endUserID = switched.UserID
 			}
 		}
 	}
@@ -286,13 +304,14 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		channel = "api"
 	}
 	msg := bus.InboundMessage{
-		Channel:   channel,
-		ChatID:    sessionKey,
-		UserID:    "api-user",
-		Text:      userText,
-		PeerKind:  "dm",
-		Params:    req.Params,
-		PhotoURLs: req.inlineImageURLs(),
+		Channel:     channel,
+		ChatID:      sessionKey,
+		UserID:      endUserID,   // end-user u_xxx for memory scope; "" → chatterUserID() falls back to owner (back-compat)
+		OwnerUserID: ownerUserID, // agent runtime resolves the owner space + bills the owner
+		Text:        userText,
+		PeerKind:    "dm",
+		Params:      req.Params,
+		PhotoURLs:   req.inlineImageURLs(),
 	}
 
 	slog.Info("chat completion request",

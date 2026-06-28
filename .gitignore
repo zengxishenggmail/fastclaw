@@ -68,6 +68,8 @@ openclaw.json
 env.toml
 
 # Local data
+data/local.db
+data/*.db
 web/node_modules/
 web/pnpm-lock.yaml
 fastclaw-patched

@@ -404,18 +404,18 @@ done:
 			ident.ActAsUserID = act
 		}
 	}
-	// If the calling app named an end-user via X-Fastclaw-End-User on an
-	// api_key request, rebind to the corresponding app_user (lazy mint).
-	// We swallow errors here so a malformed header can't 401 a request —
-	// the request just stays under the api_key owner. The OpenAI
-	// /v1/chat/completions handler also honors `user` in the request
-	// body for clients that prefer the OpenAI shape; that path calls
-	// SwitchToAppUser explicitly after parsing the body.
-	if eu := strings.TrimSpace(req.Header.Get(EndUserHeader)); eu != "" {
-		if next, swErr := r.SwitchToAppUser(req.Context(), ident, eu); swErr == nil {
-			ident = next
-		}
-	}
+	// NOTE: We intentionally do NOT switch identity to an app_user here on
+	// X-Fastclaw-End-User. Doing so rebinds the request's UserID to an
+	// app_user, and the chat handler then resolves the UserSpace from that
+	// id — but the app_user owns no agents (agents belong to the api_key
+	// OWNER), so resolveAgent returns nil → 404 "agent not found".
+	//
+	// End-user identity is now handled where it belongs — for MEMORY/USER
+	// scoping only — by the /v1/chat/completions handler, which resolves
+	// the end-user (from the `user` body field or the X-Fastclaw-End-User
+	// header) into msg.UserID while keeping the request identity (and thus
+	// agent resolution) on the OWNER. See HandleChatCompletions and
+	// fastclaw-v1-memory-isolation-fix.md.
 	return ident, nil
 }
 
